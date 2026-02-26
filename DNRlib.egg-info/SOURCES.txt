@@ -1,6 +1,13 @@
+LICENSE
 README.rst
+pyproject.toml
 setup.py
 DNRlib.egg-info/PKG-INFO
 DNRlib.egg-info/SOURCES.txt
 DNRlib.egg-info/dependency_links.txt
+DNRlib.egg-info/requires.txt
 DNRlib.egg-info/top_level.txt
+DNRlib.egg-info/~BROMIUM/PKG-INFO
+DNRlib.egg-info/~BROMIUM/SOURCES.txt
+DNRlib.egg-info/~BROMIUM/dependency_links.txt
+DNRlib.egg-info/~BROMIUM/top_level.txt

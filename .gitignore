@@ -1,1 +1,13 @@
 .pypirc
+/DNRlib.egg-info
+/docs
+/examples/~BROMIUM
+/networks/~BROMIUM
+/paper_results/results/~BROMIUM
+/DNRlib.egg-info
+/paper_results/data/~BROMIUM
+/paper_results/~BROMIUM
+/src/__pycache__
+/DNRlib.egg-info
+/src/DNRlib/~BROMIUM
+/~BROMIUM
