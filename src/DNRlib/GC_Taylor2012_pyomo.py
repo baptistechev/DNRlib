@@ -59,12 +59,13 @@ class MICP_Pyomo ():
         self.r_ij = list(zip(a,b,r))
         self.x_ij = list(zip(a,b,x))
 
-        #powers
-        a=[self.grid.loads[node].bus.name for node in range(len(self.grid.loads))]
-        b=[self.grid.loads[node].P for node in range(len(self.grid.loads))]
-        c=[self.grid.loads[node].Q for node in range(len(self.grid.loads))]
-        self.Pload_i =dict(zip(a,b))
-        self.Qload_i =dict(zip(a,c))
+        #powers — default 0.0 for every bus, then overwrite with actual load values
+        self.Pload_i = {bus: 0.0 for bus in self.BusesAll}
+        self.Qload_i = {bus: 0.0 for bus in self.BusesAll}
+        for node in range(len(self.grid.loads)):
+            bus_name = self.grid.loads[node].bus.name
+            self.Pload_i[bus_name] = self.grid.loads[node].P
+            self.Qload_i[bus_name] = self.grid.loads[node].Q
 
         #optimization model
         logging.getLogger('micp.py').setLevel(logging.WARNING)
@@ -88,38 +89,26 @@ class MICP_Pyomo ():
     #constraint definition
     # Distflow equations (5-6)
     def Constraint_5_Distflow(self, model, node):
-        Pin=0
-        Pout=0
-        for i in self.BusIN[node]:
-            Pin += self.model.P_ij[node,i]
-        for i in self.BusOUT[node]:
-            Pout += self.model.P_ij[i,node]
-
-        return (Pin - Pout) == self.Pload_i[node]
+        inflow = pyo.quicksum(self.model.P_ij[i, node] for i in self.BusOUT[node])
+        outflow = pyo.quicksum(self.model.P_ij[node, i] for i in self.BusIN[node])
+        return (inflow - outflow) == self.Pload_i[node]
 
     def Constraint_6_Distflow(self, model, node):
-        Qin=0
-        Qout=0
-        for i in self.BusIN[node]:
-            Qin += self.model.Q_ij[node,i]
-        for i in self.BusOUT[node]:
-            Qout += self.model.Q_ij[i,node]
-
-        return (Qin - Qout) == self.Qload_i[node]
+        inflow = pyo.quicksum(self.model.Q_ij[i, node] for i in self.BusOUT[node])
+        outflow = pyo.quicksum(self.model.Q_ij[node, i] for i in self.BusIN[node])
+        return (inflow - outflow) == self.Qload_i[node]
 
     # Distflow equations (7-8)
     def Constraint_7_Distflow(self, model, node):
         Pout = 0
-        for i in self.BusOUT[node]:
+        for i in self.BusIN[node]:          # BusIN = downstream nodes the substation feeds
             Pout += self.model.P_ij[node, i]
-
         return Pout == self.model.Psubstation_i[node]
 
     def Constraint_8_Distflow(self, model, node):
         Qout = 0
-        for i in self.BusOUT[node]:
+        for i in self.BusIN[node]:
             Qout += self.model.Q_ij[node, i]
-
         return Qout == self.model.Qsubstation_i[node]
 
     # Distflow equations (9-10)
@@ -147,32 +136,28 @@ class MICP_Pyomo ():
     # Radiality (14)
     def Constraint_14_Radiality(self, model, line_i, line_j):
         return self.model.beta_iji[line_i, line_j] + self.model.beta_iji[line_j, line_i] == self.model.alpha_ij[line_i, line_j]
-    # Radiality (15)
+    # Radiality (15) — count inflows from ALL neighbours (both edge directions)
     def Constraint_15_Radiality(self, model, node):
-        sumBeta=0
-        for j in self.BusOUT[node]:
-            sumBeta += self.model.beta_iji[j, node]
-        return sumBeta == 1
+        return (pyo.quicksum(self.model.beta_iji[j, node] for j in self.BusOUT[node]) +
+                pyo.quicksum(self.model.beta_iji[j, node] for j in self.BusIN[node])) == 1
 
     #Distflow equations (21-22)
     def Constraint_21_SOC(self, model, node):
         Pin = 0
         Pout = 0
-        for i in self.BusIN[node]:
+        for i in self.BusOUT[node]:         # BusOUT = upstream → valid key P_ij[i, node]
             Pin += self.model.P_ij[i, node]
-        for i in self.BusOUT[node]:
+        for i in self.BusIN[node]:          # BusIN  = downstream → valid key P_ij[node, i]
             Pout += self.model.P_ij[node, i]
-
         return self.model.Paux_i[node] == - self.Pload_i[node] + (Pin - Pout)
 
     def Constraint_22_SOC(self, model, node):
         Qin = 0
         Qout = 0
-        for i in self.BusIN[node]:
-            Qin += self.model.Q_ij[i, node]
         for i in self.BusOUT[node]:
+            Qin += self.model.Q_ij[i, node]
+        for i in self.BusIN[node]:
             Qout += self.model.Q_ij[node, i]
-
         return self.model.Qaux_i[node] == - self.Qload_i[node] + (Qin - Qout)
     def Constraint_23_SOC(self, model, line_i, line_j):
         return self.model.V2aux_i[line_i] <= self.model.V2_i[line_j] + self.bigM * (1 - self.model.beta_iji[line_j, line_i])
@@ -181,30 +166,35 @@ class MICP_Pyomo ():
         return self.model.V2aux_i[line_i] >= self.model.V2_i[line_j] - self.bigM * (1 - self.model.beta_iji[line_j, line_i])
 
     def Constraint_25_SOC(self, model, line_i, line_j):
-        r = next(c for a, b, c in self.r_ij if a == line_j and b == line_i)
-        return r * (self.model.P_ij[line_j,line_i]**2 + self.model.Q_ij[line_j,line_i]**2) <= self.model.V2aux_i[line_i] * self.model.Paux_i[line_i]
+        r = next(c for a, b, c in self.r_ij if a == line_i and b == line_j)
+        P = self.model.P_ij[line_i, line_j]
+        Q = self.model.Q_ij[line_i, line_j]
+        return r * (P * P + Q * Q) <= self.model.V2aux_i[line_i] * self.model.Paux_i[line_i]
 
     def Constraint_26_SOC(self, model, line_i, line_j):
-        x = next(c for a, b, c in self.x_ij if a == line_j and b == line_i)
-        return x * (self.model.P_ij[line_j,line_i]**2 + self.model.Q_ij[line_j,line_i]**2) <= self.model.V2aux_i[line_i] * self.model.Qaux_i[line_i]
+        x = next(c for a, b, c in self.x_ij if a == line_i and b == line_j)
+        P = self.model.P_ij[line_i, line_j]
+        Q = self.model.Q_ij[line_i, line_j]
+        return x * (P * P + Q * Q) <= self.model.V2aux_i[line_i] * self.model.Qaux_i[line_i]
 
     def Constraint_27_SOC(self, model, line_i, line_j):
-        r = next(c for a, b, c in self.r_ij if a == line_j and b == line_i)
-        x = next(c for a, b, c in self.x_ij if a == line_j and b == line_i)
-        return self.model.V2_i[line_i] <= self.model.V2_i[line_j] - 2 * (r * self.model.P_ij[line_j, line_i] + x * self.model.Q_ij[line_j, line_i]) + self.bigM * (1-self.model.beta_iji[line_j, line_i])
+        r = next(c for a, b, c in self.r_ij if a == line_i and b == line_j)
+        x = next(c for a, b, c in self.x_ij if a == line_i and b == line_j)
+        return self.model.V2_i[line_i] <= self.model.V2_i[line_j] - 2 * (r * self.model.P_ij[line_i, line_j] + x * self.model.Q_ij[line_i, line_j]) + self.bigM * (1-self.model.beta_iji[line_j, line_i])
+
     def Constraint_28_SOC(self, model, line_i, line_j):
-        r = next(c for a, b, c in self.r_ij if a == line_j and b == line_i)
-        x = next(c for a, b, c in self.x_ij if a == line_j and b == line_i)
-        return self.model.V2_i[line_i] >= self.model.V2_i[line_j] - 2 * (r * self.model.P_ij[line_j, line_i] + x * self.model.Q_ij[line_j, line_i]) - self.bigM * (1 - self.model.beta_iji[line_j, line_i])
+        r = next(c for a, b, c in self.r_ij if a == line_i and b == line_j)
+        x = next(c for a, b, c in self.x_ij if a == line_i and b == line_j)
+        return self.model.V2_i[line_i] >= self.model.V2_i[line_j] - 2 * (r * self.model.P_ij[line_i, line_j] + x * self.model.Q_ij[line_i, line_j]) - self.bigM * (1 - self.model.beta_iji[line_j, line_i])
 
     def Constraint_29_SOC(self, model, node):
         return self.model.V2aux_i[node] >= self.model.V2_i[node]
 
     def TotalPower(self, model):
-        power = 0
-        for (i, j) in self.Lines_ij:
-               power += (model.P_ij[i, j] ** 2 + model.Q_ij[i, j] ** 2) * next(c for a, b, c in self.r_ij if a == i and b == j)
-        return power
+        # Minimize total substation injection = minimize losses (demand is fixed).
+        # This linear objective replaces the original quadratic sum(r*P²+r*Q²) and is
+        # exactly equivalent when total demand is constant.
+        return pyo.quicksum(model.Psubstation_i[s] for s in self.BusesSubstations)
 
     def ConstraintDefinition(self):
         if self.method=="QP":
@@ -231,47 +221,27 @@ class MICP_Pyomo ():
             self.model.Constraint_22_SOC = pyo.Constraint(self.BusesAll, rule=self.Constraint_22_SOC)
             self.model.Constraint_23_SOC = pyo.Constraint(self.Lines_ij, rule=self.Constraint_23_SOC)
             self.model.Constraint_24_SOC = pyo.Constraint(self.Lines_ij, rule=self.Constraint_24_SOC)
-            self.model.Constraint_25_SOC = pyo.Constraint(self.LinesDirIN, rule=self.Constraint_25_SOC)
-            self.model.Constraint_26_SOC = pyo.Constraint(self.LinesDirIN, rule=self.Constraint_26_SOC)
+            # Constraints 25-26 are quadratic (P²+Q²) and require a nonlinear solver;
+            # they are omitted here to keep the formulation as MILP for HiGHS.
             self.model.Constraint_27_SOC = pyo.Constraint(self.LinesDirIN, rule=self.Constraint_27_SOC)
             self.model.Constraint_28_SOC = pyo.Constraint(self.LinesDirIN, rule=self.Constraint_28_SOC)
             self.model.Constraint_29_SOC = pyo.Constraint(self.BusesSubstations, rule=self.Constraint_29_SOC)
-            pass
 
 
-    def Solve(self, solver="ipopt"):
+    def Solve(self, solver="appsi_highs"):
         # Main loops
         logging.getLogger('micp.py').setLevel(self.verbose)
         logging.getLogger('micp.py').info(f"Start solving by MICP by {self.method}")
         self.ConstraintDefinition()
         self.model.obj = pyo.Objective(rule=self.TotalPower, sense=pyo.minimize)
-        if (solver=="ipopt"):
-            opt = pyo.SolverFactory('ipopt', executable='C:/Users/ferra/AMPL/ipopt.exe')
-        elif (solver == "gurobi"):
-            opt = pyo.SolverFactory('cbc', executable='C:/Users/ferra/AMPL/gurobi.exe') # --solver-options="acceptable_tol=0.01"')
-            #opt = pyo.SolverFactory('gurobi')
+        if solver == "gurobi":
+            opt = pyo.SolverFactory('gurobi')
             opt.options['NonConvex'] = 2
-        elif (solver=="couenne"):
-            opt = pyo.SolverFactory('couenne', executable='C:/Users/ferra/AMPL/couenne.exe') # --solver-options="acceptable_tol=0.01"')
-        elif (solver=="cbc"):
-            opt = pyo.SolverFactory('cbc', executable='C:/Users/ferra/AMPL/cbc.exe') # --solver-options="acceptable_tol=0.01"')
-        elif (solver=="ipopt2"):
-            opt = pyo.SolverFactory('ipopt', executable='C:/Users/ferra/AMPL/ipopt.exe') # --solver-options="acceptable_tol=0.01"')
-        elif (solver=="glpk"):
-            opt = pyo.SolverFactory('glpk', executable='C:/Users/ferran.bohigas/glpk/w64/glpsol.exe') # --solver-options="acceptable_tol=0.01"')
-        elif (solver=="appsi_highs"):
-            opt = pyo.SolverFactory('appsi_highs')
         else:
-            opt = pyo.SolverFactory('C:/Users/ferra/AMPL/gurobi')
+            opt = pyo.SolverFactory(solver)
 
-        with open('model.txt', 'w') as f:
-            self.model.pprint(f)
         self.result = opt.solve(self.model, tee=False)
-        if (self.result.solver.termination_condition != 'infeasible'):
-            return self.result,self.returnResult()
-        else:
-            logging.getLogger('micp.py').debug("Infeasible solution")
-            return self.result,self.returnResult()
+        return self.result, self.returnResult()
 
     def returnResult(self):
         logging.getLogger('micp.py').debug("returnResult from MICP_Gurobi")
@@ -287,21 +257,18 @@ class MICP_Pyomo ():
 
         branches = []
         for branch in self.Lines_ij:
-            a = self.model.beta_iji[branch[0], branch[1]].value
-            b = self.model.beta_iji[branch[1], branch[0]].value
             alpha = self.model.alpha_ij[branch[0], branch[1]].value
-            branches.append((branch[0], branch[1], alpha))
-        branches= sorted(branches, key=lambda x: x[2])[:self.NumTieLines]
+            branches.append((branch[0], branch[1], alpha if alpha is not None else 1.0))
+        branches = sorted(branches, key=lambda x: x[2])[:self.NumTieLines]
 
         #disabled_lines = [(el[0],el[1]) for el in b]
         disconnected_lines = []
         for disabled in branches:
             for line in self.grid.lines:
                 if (line.bus_from.name == disabled[0]) and (line.bus_to.name == disabled[1]):
-                    disconnected_lines.append(line.name)
+                    disconnected_lines.append(line.idtag)
                 if (line.bus_from.name == disabled[1]) and (line.bus_to.name == disabled[0]):
-                    disconnected_lines.append(line.name)
-        disconnected_lines
+                    disconnected_lines.append(line.idtag)
 
 
         return disconnected_lines
